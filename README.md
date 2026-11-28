@@ -33,18 +33,44 @@
 | 已交方案分草稿不改原卷 | 分支对已提交方法强制 `is_draft`，原方法只读、快照独立 |
 | 两个终端不得让无依据确认混入交卷 | 每方法 `revision` 乐观锁（`BEGIN IMMEDIATE` 串行化）+ 交卷前全量证据审计 |
 
+## 同伴互评（可补位）
+
+交卷后老师可发起一轮同伴互评，让学生评阅同题单同学的已交卷方法。
+
+- **建轮**：老师从同一题单选若干**已交卷**方法，每位学生至多入选一份，
+  取原作答人的学生标识为作者；本轮只由这些学生互评，老师给每人一个
+  非负整数评阅上限。每份卷需**两位不同同学**评阅，不能评自己的卷。
+- **派单**：建轮或修改回避关系后，服务用最小费用最大流在这些约束下
+  **覆盖尽可能多的名额**；同覆盖下**优先保留数量最多的未认领派单**。
+  已认领/已交评语且仍合格的任务钉住不动并继续占用额度；允许缺额，
+  教师视图里每份卷都能看到 `missing`（还缺几位评阅人）。
+- **回避**：发布前老师可随时整体替换有向回避关系（某学生不能评某作者），
+  修改与派单重排在**同一事务**提交——不会看到新回避配旧派单。
+  失去资格的任务即时失效（已交评语随任务退出本轮结果）；被取消的旧任务
+  不可复用，重新获派一律发新任务；被调换的未认领任务同样失效。
+- **认领与评语**：学生列出派给自己的任务，认领后阅读冻结卷快照并交一条
+  评语。重送同一认领或同一评语（同内容或同 `client_token`）返回既有结果，
+  不多占名额、不多写评语。
+- **发布**：每份卷都收满两条有效评语才能一次发布；发布后派单与评语冻结，
+  作者可读回自己的完整评语，原交卷保持原样。失效评语不会被纳入发布。
+- **身份**：调用者身份由可信上游以请求头提供（无需接入学校登录）——
+  教师端 `X-Role: teacher`；学生端 `X-Student-Id`（非 ASCII 标识按
+  百分号编码携带 UTF-8）。评阅人只能操作本人任务，作者只能读本人结果。
+
 ## 目录
 
 ```
 fraction_lab/
-  db.py        SQLite 连接与表结构
-  engine.py    纯领域逻辑（无 IO）：模板匹配、有根推导、级联待复查
-  schemas.py   Pydantic 请求模型与错误类型
-  storage.py   事务服务：填写/确认/分支/交卷，乐观锁与事件流
-  main.py      FastAPI 路由
+  db.py             SQLite 连接与表结构
+  engine.py         纯领域逻辑（无 IO）：模板匹配、有根推导、级联待复查
+  review.py         互评派单匹配（无 IO）：最小费用最大流，最大覆盖 + 最多保留
+  schemas.py        Pydantic 请求模型与错误类型
+  storage.py        事务服务：填写/确认/分支/交卷，乐观锁与事件流
+  review_storage.py 互评事务服务：建轮/回避/派单重排/认领/评语/发布
+  main.py           FastAPI 路由
 seed.py        分数基本性质（1/2 = 2/4 或 3/6）示例题单
 smoke_http.py  真实 HTTP 端到端冒烟
-tests/         14 项规则测试
+tests/         14 项规则测试 + 18 项互评测试
 ```
 
 ## 运行
@@ -87,6 +113,27 @@ python3 smoke_http.py        # 需先启动服务
 - `POST /api/methods/{id}/submit` 交卷（必填空全确认 + 证据审计，通过后冻结）
 - `GET  /api/methods/{id}/submission` 取冻结快照
 
+互评·教师端（需 `X-Role: teacher`）：
+
+- `POST /api/worksheets/{id}/review-rounds` 建互评轮
+  （`{"method_ids": [...], "quotas": {"学生": 上限}}`，立即完成首轮派单）
+- `GET  /api/worksheets/{id}/review-rounds` 本轮次列表
+- `GET  /api/review-rounds/{id}` 教师视图：配额使用、回避关系、
+  每份卷的派单、`missing` 缺额与有效评语录数
+- `PUT  /api/review-rounds/{id}/avoidances` 整体替换回避关系并原子重派
+- `POST /api/review-rounds/{id}/publish` 发布（每卷须两条有效评语）
+
+互评·学生端（需 `X-Student-Id`）：
+
+- `GET  /api/review-rounds/{id}/my-tasks` 列出派给我的任务（含冻结卷快照）
+- `GET  /api/review-tasks/{id}` 任务详情（限本人）
+- `POST /api/review-tasks/{id}/claim` 认领（重送幂等）
+- `POST /api/review-tasks/{id}/comment` 交一条评语（`client_token` 幂等）
+- `GET  /api/review-rounds/{id}/my-results` 发布后读回自己试卷的完整评语
+
 错误统一为 `{"error": {"code", "message"}}`，典型 code：`engine`（违反领域规则）、
 `ungrounded_confirmation`（无有根推导/循环自证）、`revision_conflict`（并发冲突）、
-`method_frozen`（已交卷只读）、`required_blanks_unconfirmed`、`blank_empty`。
+`method_frozen`（已交卷只读）、`required_blanks_unconfirmed`、`blank_empty`、
+`task_cancelled`（任务已失效）、`task_not_claimed`（未认领先交评语）、
+`comment_conflict`（重复/改写评语）、`incomplete_reviews`（评语不足不能发布）、
+`round_published` / `round_closed`（发布后冻结）。

@@ -71,6 +71,70 @@ CREATE TABLE IF NOT EXISTS submission (
 CREATE INDEX IF NOT EXISTS idx_entry_method ON entry(method_id);
 CREATE INDEX IF NOT EXISTS idx_event_method ON event(method_id);
 CREATE INDEX IF NOT EXISTS idx_method_attempt ON method(attempt_id);
+
+-- -------------------------------------------------------------------------- --
+-- 同伴互评
+-- -------------------------------------------------------------------------- --
+CREATE TABLE IF NOT EXISTS review_round (
+    id            TEXT PRIMARY KEY,
+    worksheet_id  TEXT NOT NULL REFERENCES worksheet(id),
+    status        TEXT NOT NULL DEFAULT 'open',   -- open | published
+    created_at    TEXT NOT NULL,
+    published_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS review_paper (
+    id          TEXT PRIMARY KEY,
+    round_id    TEXT NOT NULL REFERENCES review_round(id),
+    method_id   TEXT NOT NULL,
+    author      TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    UNIQUE(round_id, method_id),
+    UNIQUE(round_id, author)
+);
+
+CREATE TABLE IF NOT EXISTS review_quota (
+    round_id TEXT NOT NULL REFERENCES review_round(id),
+    student  TEXT NOT NULL,
+    quota    INTEGER NOT NULL CHECK (quota >= 0),
+    PRIMARY KEY (round_id, student)
+);
+
+CREATE TABLE IF NOT EXISTS review_avoidance (
+    round_id TEXT NOT NULL REFERENCES review_round(id),
+    student  TEXT NOT NULL,
+    author   TEXT NOT NULL,
+    PRIMARY KEY (round_id, student, author)
+);
+
+CREATE TABLE IF NOT EXISTS review_assignment (
+    id            TEXT PRIMARY KEY,
+    round_id      TEXT NOT NULL REFERENCES review_round(id),
+    paper_id      TEXT NOT NULL REFERENCES review_paper(id),
+    reviewer      TEXT NOT NULL,
+    state         TEXT NOT NULL DEFAULT 'open',  -- open | claimed | submitted | cancelled
+    cancel_reason TEXT,
+    created_at    TEXT NOT NULL,
+    claimed_at    TEXT,
+    cancelled_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS review_comment (
+    id            TEXT PRIMARY KEY,
+    assignment_id TEXT NOT NULL REFERENCES review_assignment(id),
+    round_id      TEXT NOT NULL REFERENCES review_round(id),
+    paper_id      TEXT NOT NULL REFERENCES review_paper(id),
+    reviewer      TEXT NOT NULL,
+    content       TEXT NOT NULL,
+    client_token  TEXT,
+    created_at    TEXT NOT NULL,
+    UNIQUE(assignment_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_paper_round ON review_paper(round_id);
+CREATE INDEX IF NOT EXISTS idx_review_assignment_round ON review_assignment(round_id);
+CREATE INDEX IF NOT EXISTS idx_review_assignment_reviewer ON review_assignment(round_id, reviewer);
+CREATE INDEX IF NOT EXISTS idx_review_comment_round ON review_comment(round_id, paper_id);
 """
 
 
@@ -81,7 +145,10 @@ def db_path() -> str:
 def get_conn() -> sqlite3.Connection:
     path = db_path()
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=30)
+    # check_same_thread=False：FastAPI 的同步路由/依赖可能在线程池的不同
+    # 线程上执行，连接只在单个请求内顺序使用；写操作靠 BEGIN IMMEDIATE
+    # 与 busy_timeout 在数据库层串行化。
+    conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
