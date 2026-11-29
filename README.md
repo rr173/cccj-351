@@ -84,6 +84,36 @@
   编码携带 UTF-8）。学生只能作答/查看自己的卷；老师管理小测并查看名册进度与
   已收卷面。
 
+## 正式小测成绩（发布、勘误与申诉）
+
+收卷结束后老师可为小测发布正式成绩，之后用**勘误**改正全班评分细则，用**申诉
+裁决**兑现给个别学生的定分。评分只读收卷冻结快照，不改写收卷证据，也不影响
+普通练习与同伴互评。
+
+- **发布**：入场窗口已结束且所有入场学生均已收卷后才能首次发布；按小测规则
+  已到期的卷在发布时按实际到期时刻结算收卷并参与评分，即使此前无人查询。
+  未入场者记缺考，无分数。老师给每空设**整数满分**，并给该空的若干合法卡片
+  设 0 到满分之间的分数；只有处于 `confirmed` 状态的卡片按细则取分，未列的
+  卡片和其他状态得零，总分为各空之和。
+- **勘误**：首次发布后各空满分固定。老师提交以**现行细则版本**为基础的勘误，
+  修改部分空的卡片给分规则并一次向全班发布（产生新细则版本与成绩版本）。
+  申诉裁决不产生新细则版本，因此不会使勘误过期；但已有另一版细则发布时，
+  基于旧细则的勘误被拒绝（`stale_rubric_base`）。
+- **申诉**：学生对本人**当前成绩版本**上的一个空提交申诉（附所见版本与理由），
+  同一空至多一宗待裁决申诉。老师可驳回或给该空定一个不超过满分的非负整数分，
+  均须附裁决理由。批准即产生新成绩版本并更新该生成绩，此后该空以定分为准、
+  不再受理新申诉；勘误重评也必须兑现该定分。
+- **勘误与待裁决申诉**：发布勘误时，若某宗待裁决申诉所针对的空按细则算出的
+  分数改变，该申诉结束并标为 `needs_resubmit`（需重提，终态——即使之后分数
+  改回也不能再裁决）；其他待裁决申诉继续有效。
+- **版本**：首次发布、勘误发布、申诉批准各产生一个正式成绩版本；旧版本的
+  分项、总分与分数来源（哪版细则 / 哪次批准裁决）均可按版本查阅。老师可看
+  全班，学生只看本人（含本人旧版与缺考记录）。
+- **并发与幂等**：发布、勘误、申诉、裁决都在 `BEGIN IMMEDIATE` 事务内串行化，
+  成绩与申诉状态一起反映某个串行顺序。写操作支持 `client_token` 重送：同一
+  调用者在同一小测内同标识同内容返回原操作结果，异内容拒绝
+  （`idempotency_conflict`）。
+
 ## 目录
 
 ```
@@ -96,6 +126,8 @@ fraction_lab/
   review_storage.py 互评事务服务：建轮/回避/派单重排/认领/评语/发布
   formal_clock.py   正式小测计时（无 IO）：停表并集、已用/剩余/到期时刻
   formal_storage.py 正式小测事务服务：建测/入场/停表/作答/收卷/进度
+  grading.py        小测评分（无 IO）：细则校验、勘误合并、冻结卷面评分
+  grading_storage.py 成绩事务服务：发布/勘误/申诉/裁决/版本与幂等
   main.py           FastAPI 路由
 seed.py        分数基本性质（1/2 = 2/4 或 3/6）示例题单
 smoke_http.py  真实 HTTP 端到端冒烟
@@ -185,6 +217,32 @@ python3 smoke_http.py        # 需先启动服务
 - `POST /api/formal-papers/{id}/submit` 提前交卷（重送/到期后返回同一份收卷结果）
 - `GET  /api/formal-papers/{id}/submission` 本人收卷面
 
+成绩·教师端（需 `X-Role: teacher`）：
+
+- `POST /api/formal-quizzes/{id}/grading/publish` 首次发布成绩
+  （`{"max_scores": {"空": 满分}, "card_scores": {"空": {"卡片": 分数}}}`，
+  可选 `client_token`；前提：入场窗口结束且全部入场学生已收卷）
+- `POST /api/formal-quizzes/{id}/grading/errata` 发布勘误
+  （`{"base_rubric_version": n, "changes": {"空": {"卡片": 分数}}}`，
+  一次向全班重评并结束受影响待裁决申诉）
+- `GET  /api/formal-quizzes/{id}/grading` 当前细则 + 当前版本全班成绩单 + 申诉统计
+- `GET  /api/formal-quizzes/{id}/grading/versions` 成绩版本列表
+- `GET  /api/formal-quizzes/{id}/grading/versions/{n}` 指定版本全班成绩单
+  （分项、总分与分数来源）
+- `GET  /api/formal-quizzes/{id}/appeals` 全部申诉（可按 `?state=` 过滤）
+- `POST /api/formal-quizzes/{id}/appeals/{appeal_id}/ruling` 裁决
+  （`{"decision": "approve" | "reject", "score": 定分, "ruling_reason": "..."}`，
+  批准产生新成绩版本）
+
+成绩·学生端（需 `X-Student-Id`）：
+
+- `GET  /api/formal-quizzes/{id}/my-grade` 本人当前已发布成绩（含缺考记录）
+- `GET  /api/formal-quizzes/{id}/my-grade/versions/{n}` 本人旧版成绩
+- `POST /api/formal-quizzes/{id}/appeals` 提交申诉
+  （`{"blank_id", "report_version", "reason"}`，可选 `client_token`；
+  只接受当前成绩版本）
+- `GET  /api/formal-quizzes/{id}/my-appeals` 本人申诉及处理结果
+
 错误统一为 `{"error": {"code", "message"}}`，典型 code：`engine`（违反领域规则）、
 `ungrounded_confirmation`（无有根推导/循环自证）、`revision_conflict`（并发冲突）、
 `method_frozen`（已交卷只读）、`required_blanks_unconfirmed`、`blank_empty`、
@@ -193,4 +251,9 @@ python3 smoke_http.py        # 需先启动服务
 `round_published` / `round_closed`（发布后冻结）、`formal_paper`（正式答卷不能走
 普通练习接口/互评）、`not_in_roster`、`entry_not_open` / `entry_closed`（不在入场
 窗口）、`paper_paused`（停表中不能作答）、`paper_collected`（已收卷不能再作答）、
-`not_collected`（尚未收卷）。
+`not_collected`（尚未收卷）、`entry_window_open` / `papers_pending`（未到发布
+时机）、`already_published` / `not_published`、`invalid_rubric`（细则非法）、
+`stale_rubric_base`（勘误基于旧细则）、`stale_report_version`（申诉基于旧成绩
+版本）、`appeal_pending` / `blank_finalized` / `appeal_closed`（申诉状态冲突）、
+`not_graded`（缺考无成绩）、`invalid_score`（裁决定分非法）、
+`idempotency_conflict`（同标识异内容重送）。

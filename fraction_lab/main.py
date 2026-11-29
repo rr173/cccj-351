@@ -8,7 +8,7 @@ from fastapi import Depends, FastAPI, Header, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import formal_storage, review_storage, storage
+from . import formal_storage, grading_storage, review_storage, storage
 from .db import get_conn, init_db
 from .engine import EngineError
 from .schemas import (
@@ -19,7 +19,11 @@ from .schemas import (
     CommentCreate,
     ConfirmRequest,
     FillRequest,
+    FormalAppealCreate,
+    FormalAppealRuling,
     FormalEnterRequest,
+    FormalErrataCreate,
+    FormalGradePublish,
     FormalPauseCreate,
     FormalPauseResolve,
     FormalQuizCreate,
@@ -432,3 +436,126 @@ def submit_formal_paper(
 ):
     revision = None if payload is None else payload.expected_revision
     return formal_storage.submit(conn, paper_id, revision, viewer=student)
+
+
+# --------------------------------------------------------------------------- #
+# 正式小测成绩：发布、勘误、申诉与裁决
+#
+# 入场窗口结束且全部入场学生收卷后，老师给每空设整数满分与卡片给分规则
+# 首次发布成绩；之后满分固定，可基于现行细则提交勘误一次向全班重评。
+# 学生对本人当前成绩单的一个空申诉，老师驳回或定分（批准产生新成绩版本）。
+# 发布/勘误/申诉/裁决均支持 client_token 幂等重送：同内容返回原结果，异内容拒绝。
+# --------------------------------------------------------------------------- #
+# ------------------------------- 教师端 ------------------------------- #
+@app.post("/api/formal-quizzes/{quiz_id}/grading/publish", status_code=201)
+def publish_formal_grades(
+    quiz_id: str,
+    payload: FormalGradePublish,
+    response: Response,
+    conn=Depends(conn_dep),
+    _=Depends(teacher_dep),
+):
+    result, created = grading_storage.publish_grades(conn, quiz_id, payload.model_dump())
+    if not created:
+        response.status_code = 200
+    return result
+
+
+@app.post("/api/formal-quizzes/{quiz_id}/grading/errata", status_code=201)
+def create_formal_errata(
+    quiz_id: str,
+    payload: FormalErrataCreate,
+    response: Response,
+    conn=Depends(conn_dep),
+    _=Depends(teacher_dep),
+):
+    result, created = grading_storage.create_errata(conn, quiz_id, payload.model_dump())
+    if not created:
+        response.status_code = 200
+    return result
+
+
+@app.get("/api/formal-quizzes/{quiz_id}/grading")
+def get_formal_grading(
+    quiz_id: str, conn=Depends(conn_dep), _=Depends(teacher_dep)
+):
+    return grading_storage.get_grading(conn, quiz_id)
+
+
+@app.get("/api/formal-quizzes/{quiz_id}/grading/versions")
+def list_formal_grade_versions(
+    quiz_id: str, conn=Depends(conn_dep), _=Depends(teacher_dep)
+):
+    return grading_storage.list_versions(conn, quiz_id)
+
+
+@app.get("/api/formal-quizzes/{quiz_id}/grading/versions/{version}")
+def get_formal_grade_version(
+    quiz_id: str, version: int, conn=Depends(conn_dep), _=Depends(teacher_dep)
+):
+    return grading_storage.get_version(conn, quiz_id, version)
+
+
+@app.get("/api/formal-quizzes/{quiz_id}/appeals")
+def list_formal_appeals(
+    quiz_id: str,
+    state: str | None = None,
+    conn=Depends(conn_dep),
+    _=Depends(teacher_dep),
+):
+    return grading_storage.list_appeals(conn, quiz_id, state)
+
+
+@app.post("/api/formal-quizzes/{quiz_id}/appeals/{appeal_id}/ruling")
+def rule_formal_appeal(
+    quiz_id: str,
+    appeal_id: str,
+    payload: FormalAppealRuling,
+    response: Response,
+    conn=Depends(conn_dep),
+    _=Depends(teacher_dep),
+):
+    result, created = grading_storage.rule_appeal(
+        conn, quiz_id, appeal_id, payload.model_dump()
+    )
+    if not created:
+        response.status_code = 200
+    return result
+
+
+# ------------------------------- 学生端 ------------------------------- #
+@app.get("/api/formal-quizzes/{quiz_id}/my-grade")
+def get_my_formal_grade(
+    quiz_id: str, student=Depends(student_dep), conn=Depends(conn_dep)
+):
+    return grading_storage.get_my_grade(conn, quiz_id, student)
+
+
+@app.get("/api/formal-quizzes/{quiz_id}/my-grade/versions/{version}")
+def get_my_formal_grade_version(
+    quiz_id: str, version: int, student=Depends(student_dep), conn=Depends(conn_dep)
+):
+    return grading_storage.get_my_grade(conn, quiz_id, student, version=version)
+
+
+@app.post("/api/formal-quizzes/{quiz_id}/appeals", status_code=201)
+def submit_formal_appeal(
+    quiz_id: str,
+    payload: FormalAppealCreate,
+    response: Response,
+    student=Depends(student_dep),
+    conn=Depends(conn_dep),
+):
+    result, created = grading_storage.submit_appeal(
+        conn, quiz_id, student, payload.model_dump()
+    )
+    if not created:
+        response.status_code = 200
+    return result
+
+
+@app.get("/api/formal-quizzes/{quiz_id}/my-appeals")
+def list_my_formal_appeals(
+    quiz_id: str, student=Depends(student_dep), conn=Depends(conn_dep)
+):
+    return grading_storage.list_my_appeals(conn, quiz_id, student)

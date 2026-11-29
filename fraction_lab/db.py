@@ -208,6 +208,82 @@ CREATE INDEX IF NOT EXISTS idx_formal_roster_quiz ON formal_roster(quiz_id, posi
 CREATE INDEX IF NOT EXISTS idx_formal_paper_quiz ON formal_paper(quiz_id);
 CREATE INDEX IF NOT EXISTS idx_formal_pause_quiz ON formal_pause(quiz_id, student);
 CREATE INDEX IF NOT EXISTS idx_formal_submission_quiz ON formal_submission(quiz_id);
+
+-- -------------------------------------------------------------------------- --
+-- 正式小测成绩：评分细则、成绩版本、申诉与幂等键
+--
+-- 评分只读收卷冻结快照（formal_submission），不改写任何收卷证据。
+-- 首次发布产生细则 v1 与成绩版本 1；勘误产生新细则版本与成绩版本；
+-- 申诉批准只产生新成绩版本（细则版本不变），因此申诉裁决不会使
+-- 以现行细则为基础的勘误过期。
+-- -------------------------------------------------------------------------- --
+CREATE TABLE IF NOT EXISTS formal_rubric (
+    id           TEXT PRIMARY KEY,
+    quiz_id      TEXT NOT NULL REFERENCES formal_quiz(id),
+    version      INTEGER NOT NULL,
+    kind         TEXT NOT NULL,              -- initial | errata
+    max_json     TEXT NOT NULL,              -- {空: 整数满分}（首版后固定）
+    rules_json   TEXT NOT NULL,              -- {空: {卡片: 分数}}
+    base_version INTEGER,                    -- 勘误基于的细则版本；首版为 NULL
+    created_at   TEXT NOT NULL,
+    UNIQUE(quiz_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS formal_grade_version (
+    id             TEXT PRIMARY KEY,
+    quiz_id        TEXT NOT NULL REFERENCES formal_quiz(id),
+    version        INTEGER NOT NULL,
+    cause          TEXT NOT NULL,            -- initial | errata | appeal
+    rubric_version INTEGER NOT NULL,
+    ref_id         TEXT,                     -- 触发源：细则 id 或申诉 id
+    created_at     TEXT NOT NULL,
+    UNIQUE(quiz_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS formal_grade_report (
+    id         TEXT PRIMARY KEY,
+    version_id TEXT NOT NULL REFERENCES formal_grade_version(id),
+    quiz_id    TEXT NOT NULL,
+    student    TEXT NOT NULL,
+    status     TEXT NOT NULL,                -- graded | absent（缺考无分数）
+    total      INTEGER,
+    items_json TEXT NOT NULL,                -- [{空, 卷面, 状态, 得分, 满分, 来源}]
+    created_at TEXT NOT NULL,
+    UNIQUE(version_id, student)
+);
+
+CREATE TABLE IF NOT EXISTS formal_appeal (
+    id             TEXT PRIMARY KEY,
+    quiz_id        TEXT NOT NULL REFERENCES formal_quiz(id),
+    student        TEXT NOT NULL,
+    blank_id       TEXT NOT NULL,
+    report_version INTEGER NOT NULL,         -- 学生提交时所见成绩单版本
+    reason         TEXT NOT NULL,
+    state          TEXT NOT NULL DEFAULT 'pending',
+                   -- pending | approved | rejected | needs_resubmit（勘误改分后需重提）
+    ruling_score   INTEGER,
+    ruling_reason  TEXT,
+    ruled_at       TEXT,
+    created_at     TEXT NOT NULL
+);
+
+-- 发布/勘误/申诉/裁决的幂等键：同一调用者在同一小测内重送同标识同内容
+-- 返回原操作结果，异内容拒绝。
+CREATE TABLE IF NOT EXISTS formal_idempotency (
+    quiz_id      TEXT NOT NULL,
+    caller       TEXT NOT NULL,              -- 'teacher' 或学生标识
+    client_token TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    result_json  TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (quiz_id, caller, client_token)
+);
+
+CREATE INDEX IF NOT EXISTS idx_formal_rubric_quiz ON formal_rubric(quiz_id, version);
+CREATE INDEX IF NOT EXISTS idx_formal_grade_version_quiz ON formal_grade_version(quiz_id, version);
+CREATE INDEX IF NOT EXISTS idx_formal_grade_report_quiz ON formal_grade_report(quiz_id, student);
+CREATE INDEX IF NOT EXISTS idx_formal_appeal_quiz ON formal_appeal(quiz_id, student);
+CREATE INDEX IF NOT EXISTS idx_formal_appeal_state ON formal_appeal(quiz_id, state);
 """
 
 
