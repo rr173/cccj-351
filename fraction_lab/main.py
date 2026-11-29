@@ -6,8 +6,9 @@ from urllib.parse import unquote
 
 from fastapi import Depends, FastAPI, Header, Request, Response
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
-from . import review_storage, storage
+from . import formal_storage, review_storage, storage
 from .db import get_conn, init_db
 from .engine import EngineError
 from .schemas import (
@@ -18,6 +19,10 @@ from .schemas import (
     CommentCreate,
     ConfirmRequest,
     FillRequest,
+    FormalEnterRequest,
+    FormalPauseCreate,
+    FormalPauseResolve,
+    FormalQuizCreate,
     ReviewRoundCreate,
     SubmitRequest,
     WorksheetCreate,
@@ -254,3 +259,176 @@ def comment_review_task(
     if created:
         response.status_code = 201
     return task
+
+
+# --------------------------------------------------------------------------- #
+# 正式小测（限时答卷）
+#
+# 教师指定题单、名册、入场起止与每人作答时长；学生凭可信上游身份头入场，
+# 每人在名册内至多一份正式答卷。停表可全班或单人发起，凭停表标识解除。
+# 正式答卷独立于普通练习：不能经 /api/methods/* 改写或送入普通交卷/互评。
+# --------------------------------------------------------------------------- #
+class FormalSubmitRequest(BaseModel):
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
+# ------------------------------- 教师端 ------------------------------- #
+@app.post("/api/formal-quizzes", status_code=201)
+def create_formal_quiz(
+    payload: FormalQuizCreate,
+    response: Response,
+    conn=Depends(conn_dep),
+    _=Depends(teacher_dep),
+):
+    quiz, created = formal_storage.create_quiz(conn, payload.model_dump())
+    if not created:
+        response.status_code = 200
+    return quiz
+
+
+@app.get("/api/formal-quizzes")
+def list_formal_quizzes(conn=Depends(conn_dep), _=Depends(teacher_dep)):
+    return {"quizzes": formal_storage.list_quizzes(conn)}
+
+
+@app.get("/api/formal-quizzes/{quiz_id}")
+def get_formal_quiz(
+    quiz_id: str, conn=Depends(conn_dep), _=Depends(teacher_dep)
+):
+    return formal_storage.get_quiz_detail(conn, quiz_id)
+
+
+@app.get("/api/formal-quizzes/{quiz_id}/papers")
+def list_formal_papers(
+    quiz_id: str, conn=Depends(conn_dep), _=Depends(teacher_dep)
+):
+    return formal_storage.list_papers(conn, quiz_id)
+
+
+@app.get("/api/formal-quizzes/{quiz_id}/papers/{student}")
+def get_formal_paper_for_student(
+    quiz_id: str, student: str, conn=Depends(conn_dep), _=Depends(teacher_dep)
+):
+    # 路径参数已由 Starlette 按 UTF-8 百分号解码，无需再次 unquote。
+    return formal_storage.get_paper_for_student(conn, quiz_id, student)
+
+
+@app.get("/api/formal-quizzes/{quiz_id}/pauses")
+def list_formal_pauses(
+    quiz_id: str, conn=Depends(conn_dep), _=Depends(teacher_dep)
+):
+    return formal_storage.list_pauses(conn, quiz_id)
+
+
+@app.post("/api/formal-quizzes/{quiz_id}/pauses", status_code=201)
+def create_formal_pause(
+    quiz_id: str,
+    payload: FormalPauseCreate,
+    response: Response,
+    conn=Depends(conn_dep),
+    _=Depends(teacher_dep),
+):
+    pause, created = formal_storage.create_pause(
+        conn, quiz_id, payload.student, payload.client_token
+    )
+    if not created:
+        response.status_code = 200
+    return pause
+
+
+@app.post("/api/formal-quizzes/{quiz_id}/pauses/{pause_id}/resolve")
+def resolve_formal_pause(
+    quiz_id: str,
+    pause_id: str,
+    payload: FormalPauseResolve | None = None,
+    conn=Depends(conn_dep),
+    _=Depends(teacher_dep),
+):
+    return formal_storage.resolve_pause(conn, pause_id, quiz_id)
+
+
+@app.get("/api/formal-papers/{paper_id}/submission")
+def get_formal_submission(
+    paper_id: str,
+    x_role: str | None = Header(default=None),
+    x_student_id: str | None = Header(default=None),
+    conn=Depends(conn_dep),
+):
+    """收卷面：教师可读任意卷，学生只能读本人卷。"""
+    is_teacher = x_role is not None and x_role.lower() == "teacher"
+    if not is_teacher:
+        if x_student_id is None or not unquote(x_student_id).strip():
+            raise ApiError(401, "unauthenticated", "缺少调用者身份头")
+        student = unquote(x_student_id)
+    else:
+        student = ""
+    return formal_storage.get_paper_submission(
+        conn, paper_id, student, is_teacher=is_teacher
+    )
+
+
+# ------------------------------- 学生端 ------------------------------- #
+def _ensure_self(student: str, viewer: str) -> None:
+    if student != viewer:
+        raise ApiError(403, "forbidden", "只能操作本人的正式答卷")
+
+
+@app.post("/api/formal-quizzes/{quiz_id}/enter", status_code=201)
+def enter_formal_quiz(
+    quiz_id: str,
+    response: Response,
+    payload: FormalEnterRequest | None = None,
+    student=Depends(student_dep),
+    conn=Depends(conn_dep),
+):
+    # 身份以可信头为准；请求体若带 student，必须与学生头一致。
+    if payload is not None and payload.student is not None:
+        _ensure_self(payload.student, student)
+    paper, created = formal_storage.enter_quiz(conn, quiz_id, student)
+    if not created:
+        response.status_code = 200
+    return paper
+
+
+@app.get("/api/formal-papers/{paper_id}")
+def get_formal_paper(
+    paper_id: str, student=Depends(student_dep), conn=Depends(conn_dep)
+):
+    return formal_storage.get_paper(conn, paper_id, student)
+
+
+@app.post("/api/formal-papers/{paper_id}/fill")
+def fill_formal_paper(
+    paper_id: str,
+    payload: FillRequest,
+    student=Depends(student_dep),
+    conn=Depends(conn_dep),
+):
+    return formal_storage.fill(
+        conn, paper_id, payload.blank_id, payload.card,
+        payload.expected_revision, viewer=student,
+    )
+
+
+@app.post("/api/formal-papers/{paper_id}/confirm")
+def confirm_formal_paper(
+    paper_id: str,
+    payload: ConfirmRequest,
+    student=Depends(student_dep),
+    conn=Depends(conn_dep),
+):
+    return formal_storage.confirm(
+        conn, paper_id, payload.blank_ids, payload.updates,
+        payload.expected_revision, viewer=student,
+    )
+
+
+@app.post("/api/formal-papers/{paper_id}/submit")
+def submit_formal_paper(
+    paper_id: str,
+    payload: FormalSubmitRequest | None = None,
+    student=Depends(student_dep),
+    conn=Depends(conn_dep),
+):
+    revision = None if payload is None else payload.expected_revision
+    return formal_storage.submit(conn, paper_id, revision, viewer=student)

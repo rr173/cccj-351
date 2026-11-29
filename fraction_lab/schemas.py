@@ -99,3 +99,38 @@ class CommentCreate(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
     # 可选幂等键：网络重试时凭它找回既有评语，不重复落库。
     client_token: str | None = Field(default=None, max_length=200)
+
+
+# --------------------------------------------------------------------------- #
+# 正式小测输入
+# --------------------------------------------------------------------------- #
+class FormalQuizCreate(BaseModel):
+    # 指定题单与名册；名册外的学生不能入场。
+    worksheet_id: str
+    students: list[str] = Field(min_length=1)
+    # 入场起止时刻（ISO-8601，可带时区；无时区按 UTC）。
+    entry_start: str
+    entry_end: str
+    # 每位学生首次入场后可用的作答时长（秒）。
+    duration_seconds: float = Field(gt=0)
+    title: str = Field(default="正式小测", min_length=1, max_length=200)
+    # 可选幂等键：重送创建请求返回同一次小测。
+    client_token: str | None = Field(default=None, max_length=200)
+
+
+class FormalEnterRequest(BaseModel):
+    # 身份以可信头 X-Student-Id 为准；可选的 student 若提供必须与头一致。
+    student: str | None = Field(default=None, max_length=100)
+
+
+class FormalPauseCreate(BaseModel):
+    # 传 student 则只停该学生；缺省为全班停表。
+    student: str | None = Field(default=None, max_length=100)
+    # 可选幂等键：重送同一次停表返回既有结果。
+    client_token: str | None = Field(default=None, max_length=200)
+
+
+class FormalPauseResolve(BaseModel):
+    # 可选的解除幂等键；重送返回既有结果。
+    client_token: str | None = Field(default=None, max_length=200)
+

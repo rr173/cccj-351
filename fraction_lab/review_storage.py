@@ -193,6 +193,11 @@ def create_round(
                     422, "worksheet_mismatch",
                     f"方法 {mid} 不属于题单 {worksheet_id}，互评须在同一题单内进行",
                 )
+            if m["formal"]:
+                raise ApiError(
+                    422, "formal_paper",
+                    f"方法 {mid} 属于正式小测答卷，不能送入同伴互评",
+                )
             if m["status"] != "submitted":
                 raise ApiError(
                     422, "method_not_submitted",

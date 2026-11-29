@@ -57,6 +57,33 @@
   教师端 `X-Role: teacher`；学生端 `X-Student-Id`（非 ASCII 标识按
   百分号编码携带 UTF-8）。评阅人只能操作本人任务，作者只能读本人结果。
 
+## 正式小测（限时答卷）
+
+老师可把现有题单用作**限时小测**：指定题单、学生名册、入场起止时刻与每人可用时长，
+按名册收回每人的一份正式答卷。正式答卷**独立于普通练习**：它使用自己的
+`attempt`/`method`（`formal=1`），普通练习接口不能看到或改写它，也不能把它
+送入普通交卷或同伴互评；原有练习/互评行为不变。
+
+- **入场**：名册内学生可从入场开始时刻起、在结束时刻前**首次入场**并开始计时；
+  重连或重送入场请求返回**同一份卷**，不重置计时。名册外学生拒绝入场。
+  入场前的时间、以及入场前的停表时间都不计入个人时长。
+- **计时**：个人可用时长为墙钟时长，但**停表区间不计入消耗**。到期时刻随停表
+  顺延；所有量都由库中持久化的墙钟时刻计算，服务重启后仍按实际经过时间计时。
+- **停表/解除**：老师可随时对**全班**或**单个学生**发起停表，凭停表标识解除。
+  同一作用域存在未解除停表时重送停表返回既有结果；重复解除返回既有结果。
+  只要还有适用于该学生的停表，其个人时长就不消耗；**重叠停表取并集**，不会
+  额外增加可用时长。停表期间学生**可查看**自己的答卷，但不能填写、确认或交卷。
+- **收卷**：学生可提前交卷；时长用尽则自动收卷。两种方式都按**当时**的作答状态
+  冻结整份卷（含未完成的空），并记录收卷**原因**（`submitted` / `timeout`）与
+  收卷时刻。到期时刻起拒绝新作答；即使到期后无人访问或服务离线，之后查询也会
+  得到按**实际到期时刻**冻结的同一份卷。重复查询/重送交卷返回同一结果。
+- **并发**：停表、解除、作答与收卷的写事务都取服务端判定时刻并在
+  `BEGIN IMMEDIATE` 内串行化；作答写事务先结算到期再写入，停表创建事务先结算
+  全部到期卷再落停表，因此**已到期或已交卷的作答不会被后来的停表恢复**。
+- **身份**：教师 `X-Role: teacher`；学生 `X-Student-Id`（非 ASCII 标识按百分号
+  编码携带 UTF-8）。学生只能作答/查看自己的卷；老师管理小测并查看名册进度与
+  已收卷面。
+
 ## 目录
 
 ```
@@ -67,10 +94,12 @@ fraction_lab/
   schemas.py        Pydantic 请求模型与错误类型
   storage.py        事务服务：填写/确认/分支/交卷，乐观锁与事件流
   review_storage.py 互评事务服务：建轮/回避/派单重排/认领/评语/发布
+  formal_clock.py   正式小测计时（无 IO）：停表并集、已用/剩余/到期时刻
+  formal_storage.py 正式小测事务服务：建测/入场/停表/作答/收卷/进度
   main.py           FastAPI 路由
 seed.py        分数基本性质（1/2 = 2/4 或 3/6）示例题单
 smoke_http.py  真实 HTTP 端到端冒烟
-tests/         14 项规则测试 + 18 项互评测试
+tests/         规则 + 互评 + 正式小测 & 计时测试
 ```
 
 ## 运行
@@ -131,9 +160,37 @@ python3 smoke_http.py        # 需先启动服务
 - `POST /api/review-tasks/{id}/comment` 交一条评语（`client_token` 幂等）
 - `GET  /api/review-rounds/{id}/my-results` 发布后读回自己试卷的完整评语
 
+正式小测·教师端（需 `X-Role: teacher`）：
+
+- `POST /api/formal-quizzes` 建正式小测
+  （`{"worksheet_id", "students", "entry_start", "entry_end", "duration_seconds"}`，
+  可选 `title` 与 `client_token` 幂等键）
+- `GET  /api/formal-quizzes` 小测列表
+- `GET  /api/formal-quizzes/{id}` 名册进度（未入场/作答中/已交/已到期）、
+  收卷统计、停表列表与已收卷面
+- `GET  /api/formal-quizzes/{id}/papers` 全部已入场答卷（含未收卷当前卷面）
+- `GET  /api/formal-quizzes/{id}/papers/{student}` 指定学生答卷
+- `GET  /api/formal-quizzes/{id}/pauses` 停表记录
+- `POST /api/formal-quizzes/{id}/pauses` 发起停表
+  （`{"student": ...}` 为单人，缺省为全班；可选 `client_token`）
+- `POST /api/formal-quizzes/{id}/pauses/{pause_id}/resolve` 解除停表（幂等）
+- `GET  /api/formal-papers/{paper_id}/submission` 收卷面（教师可读任意卷）
+
+正式小测·学生端（需 `X-Student-Id`）：
+
+- `POST /api/formal-quizzes/{id}/enter` 首次入场并开始计时；重送返回同一份卷
+- `GET  /api/formal-papers/{id}` 查看本人答卷（含剩余时长、是否停表、收卷结果）
+- `POST /api/formal-papers/{id}/fill` 填写（沿用演算规则；停表/收卷后拒绝）
+- `POST /api/formal-papers/{id}/confirm` 确认（沿用演算规则）
+- `POST /api/formal-papers/{id}/submit` 提前交卷（重送/到期后返回同一份收卷结果）
+- `GET  /api/formal-papers/{id}/submission` 本人收卷面
+
 错误统一为 `{"error": {"code", "message"}}`，典型 code：`engine`（违反领域规则）、
 `ungrounded_confirmation`（无有根推导/循环自证）、`revision_conflict`（并发冲突）、
 `method_frozen`（已交卷只读）、`required_blanks_unconfirmed`、`blank_empty`、
 `task_cancelled`（任务已失效）、`task_not_claimed`（未认领先交评语）、
 `comment_conflict`（重复/改写评语）、`incomplete_reviews`（评语不足不能发布）、
-`round_published` / `round_closed`（发布后冻结）。
+`round_published` / `round_closed`（发布后冻结）、`formal_paper`（正式答卷不能走
+普通练习接口/互评）、`not_in_roster`、`entry_not_open` / `entry_closed`（不在入场
+窗口）、`paper_paused`（停表中不能作答）、`paper_collected`（已收卷不能再作答）、
+`not_collected`（尚未收卷）。

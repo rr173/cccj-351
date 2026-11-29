@@ -89,6 +89,16 @@ def _check_open(row: sqlite3.Row) -> None:
         raise ApiError(409, "method_frozen", "该方法已交卷冻结，不能修改；请从其分出草稿")
 
 
+def _reject_formal(row: sqlite3.Row) -> None:
+    """普通练习接口与正式答卷完全隔离。"""
+    if "formal" in row.keys() and row["formal"]:
+        raise ApiError(
+            409,
+            "formal_paper",
+            "这是正式小测答卷，不能通过普通练习接口访问或改写；请使用正式答卷接口",
+        )
+
+
 def _check_revision(row: sqlite3.Row, expected: int) -> None:
     if row["revision"] != expected:
         raise ApiError(
@@ -223,9 +233,14 @@ def get_attempt(conn: sqlite3.Connection, attempt_id: str) -> dict:
     row = conn.execute("SELECT * FROM attempt WHERE id = ?", (attempt_id,)).fetchone()
     if row is None:
         raise ApiError(404, "not_found", f"尝试不存在: {attempt_id}")
+    _reject_formal(row)
+    return _attempt_public(conn, row)
+
+
+def _attempt_public(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
     schema = _load_schema(conn, row["worksheet_id"])
     methods = conn.execute(
-        "SELECT * FROM method WHERE attempt_id = ? ORDER BY created_at, id", (attempt_id,)
+        "SELECT * FROM method WHERE attempt_id = ? ORDER BY created_at, id", (row["id"],)
     ).fetchall()
     return {
         "id": row["id"],
@@ -253,19 +268,22 @@ def get_attempt(conn: sqlite3.Connection, attempt_id: str) -> dict:
 
 def list_attempts(conn: sqlite3.Connection, worksheet_id: str) -> list[dict]:
     rows = conn.execute(
-        "SELECT id FROM attempt WHERE worksheet_id = ? ORDER BY created_at", (worksheet_id,)
+        "SELECT id FROM attempt WHERE worksheet_id = ? AND formal = 0"
+        " ORDER BY created_at",
+        (worksheet_id,),
     ).fetchall()
     return [get_attempt(conn, r["id"]) for r in rows]
 
 
 def get_method(conn: sqlite3.Connection, method_id: str) -> dict:
     row = _get_method_row(conn, method_id)
+    _reject_formal(row)
     schema = _load_schema(conn, row["worksheet_id"])
     return _method_public(conn, row, schema)
 
 
 def get_events(conn: sqlite3.Connection, method_id: str) -> dict:
-    _get_method_row(conn, method_id)
+    _reject_formal(_get_method_row(conn, method_id))
     rows = conn.execute(
         "SELECT id, kind, blank_id, detail_json, created_at FROM event"
         " WHERE method_id = ? ORDER BY id",
@@ -294,49 +312,69 @@ def fill_entry(
 ) -> dict:
     try:
         conn.execute("BEGIN IMMEDIATE")
-        row = _get_method_row(conn, method_id)
-        _check_open(row)
-        _check_revision(row, expected_revision)
-        schema = _load_schema(conn, row["worksheet_id"])
-        if blank_id not in schema.blanks:
-            raise ApiError(422, "unknown_blank", f"未知空: {blank_id}")
-        engine.check_card(schema, blank_id, card)
-        entries = _load_entries(conn, schema, method_id)
-        entry = entries[blank_id]
-        now = _now()
-
-        if entry.value == card:
-            # 同值重复填写不改变任何证据状态（review 仍须显式重新确认）。
-            conn.commit()
-            return get_method(conn, method_id)
-
-        old_value = entry.value
-        entry.value = card
-        entry.state = "filled"
-        entry.confirmed_template_id = None
-        entry.confirmed_at = None
-        entry.updated_at = now
-        conn.execute(
-            "UPDATE entry SET value = ?, state = 'filled', confirmed_template_id = NULL,"
-            " confirmed_at = NULL, updated_at = ? WHERE method_id = ? AND blank_id = ?",
-            (card, now, method_id, blank_id),
-        )
-        _add_event(
-            conn, method_id, row["attempt_id"], "fill",
-            {"blank_id": blank_id, "old_value": old_value, "new_value": card},
-            blank_id,
-        )
-
-        reviewed = engine.cascade_review(schema, entries)
-        _persist_reviewed(conn, method_id, row["attempt_id"], reviewed, entries, now)
-        conn.execute(
-            "UPDATE method SET revision = revision + 1 WHERE id = ?", (method_id,)
-        )
+        _fill_in_tx(conn, method_id, blank_id, card, expected_revision, guard=None)
         conn.commit()
     except Exception:
         conn.rollback()
         raise
     return get_method(conn, method_id)
+
+
+def _fill_in_tx(
+    conn: sqlite3.Connection,
+    method_id: str,
+    blank_id: str,
+    card: str,
+    expected_revision: int,
+    guard,
+    allow_formal: bool = False,
+) -> None:
+    """在调用方已开启的事务内落一次填写；guard 在读到方法行后立即调用。
+
+    正式答卷借用同一套演算规则，只在 guard 里追加“未收卷且未停表”的准入判断，
+    因此填写/确认逻辑本身不分叉；普通练习入口默认拒绝 formal 方法。
+    """
+    row = _get_method_row(conn, method_id)
+    if not allow_formal:
+        _reject_formal(row)
+    _check_open(row)
+    _check_revision(row, expected_revision)
+    if guard is not None:
+        guard(conn, row)
+    schema = _load_schema(conn, row["worksheet_id"])
+    if blank_id not in schema.blanks:
+        raise ApiError(422, "unknown_blank", f"未知空: {blank_id}")
+    engine.check_card(schema, blank_id, card)
+    entries = _load_entries(conn, schema, method_id)
+    entry = entries[blank_id]
+    now = _now()
+
+    if entry.value == card:
+        # 同值重复填写不改变任何证据状态（review 仍须显式重新确认）。
+        return
+
+    old_value = entry.value
+    entry.value = card
+    entry.state = "filled"
+    entry.confirmed_template_id = None
+    entry.confirmed_at = None
+    entry.updated_at = now
+    conn.execute(
+        "UPDATE entry SET value = ?, state = 'filled', confirmed_template_id = NULL,"
+        " confirmed_at = NULL, updated_at = ? WHERE method_id = ? AND blank_id = ?",
+        (card, now, method_id, blank_id),
+    )
+    _add_event(
+        conn, method_id, row["attempt_id"], "fill",
+        {"blank_id": blank_id, "old_value": old_value, "new_value": card},
+        blank_id,
+    )
+
+    reviewed = engine.cascade_review(schema, entries)
+    _persist_reviewed(conn, method_id, row["attempt_id"], reviewed, entries, now)
+    conn.execute(
+        "UPDATE method SET revision = revision + 1 WHERE id = ?", (method_id,)
+    )
 
 
 def _persist_reviewed(
@@ -372,79 +410,98 @@ def confirm_entries(
 ) -> dict:
     try:
         conn.execute("BEGIN IMMEDIATE")
-        row = _get_method_row(conn, method_id)
-        _check_open(row)
-        _check_revision(row, expected_revision)
-        schema = _load_schema(conn, row["worksheet_id"])
-        now = _now()
-
-        unknown = [b for b in blank_ids if b not in schema.blanks]
-        if unknown:
-            raise ApiError(422, "unknown_blank", f"未知空: {sorted(unknown)}")
-        extra = set(updates) - set(blank_ids)
-        if extra:
-            raise ApiError(422, "update_outside_group", f"更新的空不在确认组内: {sorted(extra)}")
-        for bid, card in updates.items():
-            engine.check_card(schema, bid, card)
-
-        entries = _load_entries(conn, schema, method_id)
-
-        # 原子地先应用组内更正。
-        for bid, card in updates.items():
-            entry = entries[bid]
-            if entry.value != card:
-                old = entry.value
-                entry.value = card
-                entry.state = "filled"
-                entry.confirmed_template_id = None
-                entry.confirmed_at = None
-                entry.updated_at = now
-                conn.execute(
-                    "UPDATE entry SET value = ?, state = 'filled', confirmed_template_id = NULL,"
-                    " confirmed_at = NULL, updated_at = ? WHERE method_id = ? AND blank_id = ?",
-                    (card, now, method_id, bid),
-                )
-                _add_event(
-                    conn, method_id, row["attempt_id"], "fill",
-                    {"blank_id": bid, "old_value": old, "new_value": card, "in_group": True},
-                    bid,
-                )
-
-        for bid in blank_ids:
-            if entries[bid].value is None:
-                raise ApiError(422, "blank_empty", f"空 {bid} 尚未填写卡片，不能确认")
-
-        try:
-            chosen = engine.resolve_grounded(schema, blank_ids, entries)
-        except engine.EngineError as exc:
-            raise ApiError(409, "ungrounded_confirmation", str(exc))
-
-        for bid, tpl in chosen.items():
-            entries[bid].state = "confirmed"
-            entries[bid].confirmed_template_id = tpl.id
-            entries[bid].confirmed_at = now
-            entries[bid].updated_at = now
-            conn.execute(
-                "UPDATE entry SET state = 'confirmed', confirmed_template_id = ?,"
-                " confirmed_at = ?, updated_at = ? WHERE method_id = ? AND blank_id = ?",
-                (tpl.id, now, now, method_id, bid),
-            )
-            _add_event(
-                conn, method_id, row["attempt_id"], "confirm",
-                {"blank_id": bid, "template_id": tpl.id, "group": sorted(blank_ids)},
-                bid,
-            )
-
-        # 组内更正可能使组外下游失去依据（review 空不能作前提）。
-        reviewed = engine.cascade_review(schema, entries)
-        _persist_reviewed(conn, method_id, row["attempt_id"], reviewed, entries, now)
-
-        conn.execute("UPDATE method SET revision = revision + 1 WHERE id = ?", (method_id,))
+        _confirm_in_tx(
+            conn, method_id, blank_ids, updates, expected_revision, guard=None
+        )
         conn.commit()
     except Exception:
         conn.rollback()
         raise
     return get_method(conn, method_id)
+
+
+def _confirm_in_tx(
+    conn: sqlite3.Connection,
+    method_id: str,
+    blank_ids: list[str],
+    updates: dict[str, str],
+    expected_revision: int,
+    guard,
+    allow_formal: bool = False,
+) -> None:
+    """在调用方已开启的事务内落一次确认；guard 语义同 _fill_in_tx。"""
+    row = _get_method_row(conn, method_id)
+    if not allow_formal:
+        _reject_formal(row)
+    _check_open(row)
+    _check_revision(row, expected_revision)
+    if guard is not None:
+        guard(conn, row)
+    schema = _load_schema(conn, row["worksheet_id"])
+    now = _now()
+
+    unknown = [b for b in blank_ids if b not in schema.blanks]
+    if unknown:
+        raise ApiError(422, "unknown_blank", f"未知空: {sorted(unknown)}")
+    extra = set(updates) - set(blank_ids)
+    if extra:
+        raise ApiError(422, "update_outside_group", f"更新的空不在确认组内: {sorted(extra)}")
+    for bid, card in updates.items():
+        engine.check_card(schema, bid, card)
+
+    entries = _load_entries(conn, schema, method_id)
+
+    # 原子地先应用组内更正。
+    for bid, card in updates.items():
+        entry = entries[bid]
+        if entry.value != card:
+            old = entry.value
+            entry.value = card
+            entry.state = "filled"
+            entry.confirmed_template_id = None
+            entry.confirmed_at = None
+            entry.updated_at = now
+            conn.execute(
+                "UPDATE entry SET value = ?, state = 'filled', confirmed_template_id = NULL,"
+                " confirmed_at = NULL, updated_at = ? WHERE method_id = ? AND blank_id = ?",
+                (card, now, method_id, bid),
+            )
+            _add_event(
+                conn, method_id, row["attempt_id"], "fill",
+                {"blank_id": bid, "old_value": old, "new_value": card, "in_group": True},
+                bid,
+            )
+
+    for bid in blank_ids:
+        if entries[bid].value is None:
+            raise ApiError(422, "blank_empty", f"空 {bid} 尚未填写卡片，不能确认")
+
+    try:
+        chosen = engine.resolve_grounded(schema, blank_ids, entries)
+    except engine.EngineError as exc:
+        raise ApiError(409, "ungrounded_confirmation", str(exc))
+
+    for bid, tpl in chosen.items():
+        entries[bid].state = "confirmed"
+        entries[bid].confirmed_template_id = tpl.id
+        entries[bid].confirmed_at = now
+        entries[bid].updated_at = now
+        conn.execute(
+            "UPDATE entry SET state = 'confirmed', confirmed_template_id = ?,"
+            " confirmed_at = ?, updated_at = ? WHERE method_id = ? AND blank_id = ?",
+            (tpl.id, now, now, method_id, bid),
+        )
+        _add_event(
+            conn, method_id, row["attempt_id"], "confirm",
+            {"blank_id": bid, "template_id": tpl.id, "group": sorted(blank_ids)},
+            bid,
+        )
+
+    # 组内更正可能使组外下游失去依据（review 空不能作前提）。
+    reviewed = engine.cascade_review(schema, entries)
+    _persist_reviewed(conn, method_id, row["attempt_id"], reviewed, entries, now)
+
+    conn.execute("UPDATE method SET revision = revision + 1 WHERE id = ?", (method_id,))
 
 
 # --------------------------------------------------------------------------- #
@@ -461,6 +518,7 @@ def branch_method(
     try:
         conn.execute("BEGIN IMMEDIATE")
         parent = _get_method_row(conn, parent_id)
+        _reject_formal(parent)
         # 已交卷方法允许分出草稿，其余变更一律禁止。
         if parent["status"] == "open":
             _check_revision(parent, expected_revision)
@@ -519,6 +577,7 @@ def submit_method(conn: sqlite3.Connection, method_id: str, expected_revision: i
     try:
         conn.execute("BEGIN IMMEDIATE")
         row = _get_method_row(conn, method_id)
+        _reject_formal(row)
         _check_open(row)
         _check_revision(row, expected_revision)
         schema = _load_schema(conn, row["worksheet_id"])
@@ -582,6 +641,7 @@ def submit_method(conn: sqlite3.Connection, method_id: str, expected_revision: i
 
 
 def get_submission(conn: sqlite3.Connection, method_id: str) -> dict:
+    _reject_formal(_get_method_row(conn, method_id))
     row = conn.execute(
         "SELECT id, snapshot_json, created_at FROM submission WHERE method_id = ?"
         " ORDER BY created_at DESC LIMIT 1",

@@ -21,7 +21,11 @@ CREATE TABLE IF NOT EXISTS attempt (
     student          TEXT NOT NULL,
     status           TEXT NOT NULL DEFAULT 'in_progress',
     root_method_id   TEXT,
-    created_at       TEXT NOT NULL
+    created_at       TEXT NOT NULL,
+    -- 正式小测答卷的尝试与普通练习彼此独立：formal=1 的尝试不出现在
+    -- 普通练习列表里，也不能通过普通练习接口修改。
+    formal           INTEGER NOT NULL DEFAULT 0,
+    paper_id         TEXT
 );
 
 CREATE TABLE IF NOT EXISTS method (
@@ -35,7 +39,9 @@ CREATE TABLE IF NOT EXISTS method (
     status           TEXT NOT NULL DEFAULT 'open',
     revision         INTEGER NOT NULL DEFAULT 1,
     created_at       TEXT NOT NULL,
-    submitted_at     TEXT
+    submitted_at     TEXT,
+    formal           INTEGER NOT NULL DEFAULT 0,
+    paper_id         TEXT
 );
 
 CREATE TABLE IF NOT EXISTS entry (
@@ -135,6 +141,73 @@ CREATE INDEX IF NOT EXISTS idx_review_paper_round ON review_paper(round_id);
 CREATE INDEX IF NOT EXISTS idx_review_assignment_round ON review_assignment(round_id);
 CREATE INDEX IF NOT EXISTS idx_review_assignment_reviewer ON review_assignment(round_id, reviewer);
 CREATE INDEX IF NOT EXISTS idx_review_comment_round ON review_comment(round_id, paper_id);
+
+-- -------------------------------------------------------------------------- --
+-- 正式小测（限时答卷）
+--
+-- 正式答卷与普通练习各自独立：试卷拥有自己的 attempt/method（formal=1），
+-- 但普通练习接口拒绝操作 formal 方法，互评建轮也拒绝正式方法。
+-- 计时全部用库里持久化的墙钟时刻计算，服务重启不丢，也不依赖内存计时器。
+-- -------------------------------------------------------------------------- --
+CREATE TABLE IF NOT EXISTS formal_quiz (
+    id               TEXT PRIMARY KEY,
+    worksheet_id     TEXT NOT NULL REFERENCES worksheet(id),
+    title            TEXT NOT NULL,
+    entry_start      TEXT NOT NULL,
+    entry_end        TEXT NOT NULL,
+    duration_seconds REAL NOT NULL CHECK (duration_seconds > 0),
+    client_token     TEXT,
+    created_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS formal_roster (
+    quiz_id   TEXT NOT NULL REFERENCES formal_quiz(id),
+    student   TEXT NOT NULL,
+    position  INTEGER NOT NULL,
+    PRIMARY KEY (quiz_id, student)
+);
+
+CREATE TABLE IF NOT EXISTS formal_paper (
+    id             TEXT PRIMARY KEY,
+    quiz_id        TEXT NOT NULL REFERENCES formal_quiz(id),
+    student        TEXT NOT NULL,
+    attempt_id     TEXT NOT NULL,
+    method_id      TEXT NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'in_progress',  -- in_progress | submitted | expired
+    first_entry_at TEXT NOT NULL,
+    created_at     TEXT NOT NULL,
+    collected_at   TEXT,
+    collect_reason TEXT,   -- submitted | timeout
+    UNIQUE(quiz_id, student)
+);
+
+CREATE TABLE IF NOT EXISTS formal_pause (
+    id           TEXT PRIMARY KEY,
+    quiz_id      TEXT NOT NULL REFERENCES formal_quiz(id),
+    student      TEXT,                 -- NULL 表示全班停表
+    scope        TEXT NOT NULL,        -- class | student
+    client_token TEXT,
+    started_at   TEXT NOT NULL,
+    resolved_at  TEXT,
+    created_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS formal_submission (
+    id            TEXT PRIMARY KEY,
+    paper_id      TEXT NOT NULL UNIQUE REFERENCES formal_paper(id),
+    quiz_id       TEXT NOT NULL REFERENCES formal_quiz(id),
+    student       TEXT NOT NULL,
+    method_id     TEXT NOT NULL,
+    reason        TEXT NOT NULL,
+    collected_at  TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    created_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_formal_roster_quiz ON formal_roster(quiz_id, position);
+CREATE INDEX IF NOT EXISTS idx_formal_paper_quiz ON formal_paper(quiz_id);
+CREATE INDEX IF NOT EXISTS idx_formal_pause_quiz ON formal_pause(quiz_id, student);
+CREATE INDEX IF NOT EXISTS idx_formal_submission_quiz ON formal_submission(quiz_id);
 """
 
 
@@ -157,5 +230,39 @@ def get_conn() -> sqlite3.Connection:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
+    # 旧库可能没有正式小测新增的列；先补列再执行完整建表脚本。
+    _migrate_legacy_columns(conn)
     conn.executescript(SCHEMA_SQL)
+    conn.commit()
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {r["name"] for r in rows}
+
+
+def _migrate_legacy_columns(conn: sqlite3.Connection) -> None:
+    """给正式小测之前建立的库补上 formal 相关列（幂等）。"""
+    tables = {
+        r["name"]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    }
+    if "attempt" in tables:
+        cols = _table_columns(conn, "attempt")
+        if "formal" not in cols:
+            conn.execute(
+                "ALTER TABLE attempt ADD COLUMN formal INTEGER NOT NULL DEFAULT 0"
+            )
+        if "paper_id" not in cols:
+            conn.execute("ALTER TABLE attempt ADD COLUMN paper_id TEXT")
+    if "method" in tables:
+        cols = _table_columns(conn, "method")
+        if "formal" not in cols:
+            conn.execute(
+                "ALTER TABLE method ADD COLUMN formal INTEGER NOT NULL DEFAULT 0"
+            )
+        if "paper_id" not in cols:
+            conn.execute("ALTER TABLE method ADD COLUMN paper_id TEXT")
     conn.commit()
